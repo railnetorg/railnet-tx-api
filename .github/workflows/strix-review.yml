@@ -1,0 +1,93 @@
+# Strix security review of a pull request, on demand: add the label `strix-review`.
+#
+# Safety: runs on `pull_request` (never pull_request_target) and only for branches in this
+# repository, so fork PRs never get the secret. Applying a label needs triage access, which makes
+# the label the approval. Strix executes the PR's code only inside its Docker sandbox, under the
+# rules in .github/strix/instructions.md (no traffic to real hosts).
+# Report-only: findings are posted as a PR comment and an artifact; the job does not fail on them.
+name: strix-review
+on:
+  pull_request:
+    types: [labeled]
+permissions: {}
+concurrency:
+  group: strix-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  strix:
+    if: github.event.label.name == 'strix-review' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write   # the summary comment
+    env:
+      # Strix with the Claude Code backend (usestrix/strix#1579), pinned to a commit
+      STRIX_REF: 4b7816055a195f2281c23e907e770e0e22b9d3df
+      CLAUDE_CODE_VERSION: 2.1.334
+      STRIX_IMAGE: ghcr.io/usestrix/strix-sandbox@sha256:f6906c3114e504fd1a218fcf028d7a0e46851118403a438b63956de6ea7c4331
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Install Strix and Claude Code
+        run: |
+          uv tool install --python 3.12 "git+https://github.com/seanturner83/strix@${STRIX_REF}"
+          npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+      - name: Pull sandbox image (timed)
+        run: |
+          start=$(date +%s)
+          docker pull --quiet "$STRIX_IMAGE"
+          echo "pull_seconds=$(( $(date +%s) - start ))" >> "$GITHUB_STEP_SUMMARY"
+      - name: Strix (diff scope)
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          STRIX_LLM: claude-code/sonnet
+          STRIX_TELEMETRY: "0"
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          start=$(date +%s)
+          strix -n -t . --scope-mode diff --diff-base "origin/${BASE_REF}" -m quick \
+            --max-turns 120 --max-budget 5 --instruction-file .github/strix/instructions.md || true
+          echo "strix_seconds=$(( $(date +%s) - start ))" >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strix-run
+          path: strix_runs/
+          retention-days: 30
+      - name: Comment summary on the PR
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          run_dir=$(find strix_runs -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d" " -f2-)
+          python3 - "$run_dir" > comment.md <<'PY'
+          import json, os, sys
+          d = sys.argv[1] if len(sys.argv) > 1 else ""
+          p = os.path.join(d, "vulnerabilities.json") if d else ""
+          vs = json.load(open(p)) if p and os.path.exists(p) else None
+          url = os.environ["RUN_URL"]
+          if vs is None:
+              print(f"**Strix review** did not produce results. See the [run]({url}).")
+          elif not vs:
+              print(f"**Strix review**: no findings in this diff. [Run and artifacts]({url}).")
+          else:
+              print(f"**Strix review**: {len(vs)} finding(s). Full reports, PoCs and evidence are in the [run artifact]({url}).\n")
+              print("| Severity | Confidence | Finding | Where |\n|---|---|---|---|")
+              for v in sorted(vs, key=lambda v: ["critical","high","medium","low","info"].index(str(v.get("severity","info")).lower()) if str(v.get("severity","info")).lower() in ["critical","high","medium","low","info"] else 9):
+                  locs = v.get("code_locations") or []
+                  if isinstance(locs, str):
+                      import ast
+                      try: locs = ast.literal_eval(locs)
+                      except Exception: locs = []
+                  where = ", ".join(f"`{l.get('file')}:{l.get('start_line')}`" for l in locs[:2])
+                  title = str(v.get("title","")).replace("|", "/")
+                  print(f"| {v.get('severity','')} | {v.get('confidence','')} | {title} | {where} |")
+          print("\n<sub>On-demand review (label `strix-review`). Report only; it does not block merging.</sub>")
+          PY
+          gh pr comment "$PR" --body-file comment.md
